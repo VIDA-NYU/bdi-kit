@@ -3,6 +3,7 @@ import re
 import sys
 import ast
 import json
+import threading
 import time
 import uuid
 import asyncio
@@ -255,6 +256,34 @@ def target_allowed_values(target, attribute):
         allowed = None
     _ALLOWED_CACHE[key] = allowed
     return allowed
+
+
+_LAST_TARGET = {"path": "gdc"}  # last target schema a tool was called with
+
+
+def value_not_allowed(tool_name, a):
+    """Block a value change whose new value is not an allowed value of the target
+    column (e.g. a value the model made up). The user's own words win: a value named
+    in the user's latest message is let through. Returns a message, or None if fine."""
+    if not tool_name.startswith("update_value_matching"):
+        return None
+    new = a.get("new_target_value")
+    if new is None or str(new).strip() == "":
+        return None
+    allowed = target_allowed_values(_LAST_TARGET["path"], a.get("target_attribute"))
+    if not allowed:  # None = unknown, [] = free values like numbers
+        return None
+    if str(new) in allowed:
+        return None
+    if str(new).lower() in LOCKS.text.lower():  # the user named this value: their call
+        return None
+    close = closest_names(allowed, [str(a.get("source_value", "")), str(new)], n=10)
+    return (
+        f"NOT SAVED: '{new}' is not an allowed value of '{a.get('target_attribute')}'. "
+        f"Allowed values with similar words: {', '.join(map(str, close))}. These are "
+        f"only spelling-based; for real candidates run rank_value_matches for this "
+        f"source value. Pick an allowed value or ask the user."
+    )
 
 
 def split_value_pairs(pairs, target):
@@ -586,15 +615,36 @@ def duplicate_targets(pairs, column_order=None):
     return dups
 
 
+def fill_counts(path):
+    """Non-empty values per source column, e.g. {'Tumor_Site': 110}."""
+    try:
+        import pandas as pd
+
+        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        return {c: int((df[c].str.strip() != "").sum()) for c in df.columns}
+    except Exception:
+        return {}
+
+
 def duplicate_warning(dups):
     lines = [
         "WARNING: more than one source column maps to the same target column. The "
         "harmonized file can hold only ONE of them (the last one overwrites the others):"
     ]
+    filled = fill_counts(_LAST_SOURCE["path"]) if _LAST_SOURCE["path"] else {}
     for tgt, srcs in dups.items():
+        counts = ", ".join(f"{s}: {filled[s]} rows filled" for s in srcs if s in filled)
+        most = max((filled.get(s, -1) for s in srcs), default=-1)
+        fullest = [s for s in srcs if filled.get(s, -1) == most]
+        which = (
+            f"{fullest[0]} has the most data"
+            if len(fullest) == 1
+            else "they are equally filled"
+        )
         lines.append(
             f"- {tgt} <- {', '.join(srcs)} (only {srcs[-1]} would be kept; "
             f"{', '.join(srcs[:-1])} would be lost)"
+            + (f" [{counts}; {which}]" if counts else "")
         )
     lines.append(
         "Tell the user about this and ask what they want, giving these options:\n"
@@ -602,14 +652,95 @@ def duplicate_warning(dups):
         "rank_schema_matches for it and suggest the best 2-3 candidates).\n"
         "  2. Keep it as it is (only the last column is saved, the others are lost).\n"
         "  3. Something else they prefer.\n"
-        "Do not harmonize until the user has answered."
+        "Do not harmonize until the user has answered. Once the user has answered "
+        "(or has already said to keep the mappings as they are), call "
+        "materialize_mapping again: agent.py lets the second call through and the "
+        "file is saved."
     )
     return "\n".join(lines)
+
+
+EMPTY_MEANS_NOTHING = 0.5  # source column more than half empty: do not fill "Unknown"
+
+
+def fill_empty_with_unknown(out_path, source_path, pairs, target):
+    """After harmonizing: a source cell that was empty stays blank in the output,
+    because the matchers skip empty values. GDC uses "Unknown" for this, so fill it in
+    for every column whose allowed values include "Unknown". Free-value columns
+    (numbers) are left alone. Returns a note for the agent and the trace, or ""."""
+    try:
+        import pandas as pd
+
+        src = pd.read_csv(source_path, dtype=str, keep_default_na=False)
+        out = pd.read_csv(out_path, dtype=str, keep_default_na=False)
+    except Exception:
+        return ""
+    if len(src) != len(out):
+        return ""
+    done, skipped = [], []
+    for s, t in pairs:
+        if s not in src.columns or t not in out.columns:
+            continue
+        allowed = target_allowed_values(target, t) or []
+        if "Unknown" not in allowed:
+            continue
+        src_empty = src[s].str.strip() == ""
+        empty = src_empty & (out[t].str.strip() == "")
+        if not empty.any():
+            continue
+        if src_empty.mean() > EMPTY_MEANS_NOTHING:
+            # mostly empty = an optional column (e.g. Tumor_Site_Other): empty there
+            # means "nothing to add", not "unknown", so leave it blank
+            skipped.append(f"{t} ({int(src_empty.sum())} of {len(src)} empty)")
+            continue
+        out.loc[empty, t] = "Unknown"
+        done.append(f"{t} ({int(empty.sum())})")
+    if done:
+        out.to_csv(out_path, index=False)
+    note = ""
+    if done:
+        note += (
+            "agent.py filled empty cells with 'Unknown' (the source cell was empty, so "
+            "the matchers had left it blank): " + ", ".join(done) + ".\n"
+        )
+    if skipped:
+        note += (
+            "agent.py left these empty cells blank, because the source column is mostly "
+            "empty (an optional column, where empty means 'nothing to add'): "
+            + ", ".join(skipped) + ".\n"
+        )
+    return note
+
+
+def saved_mappings_footer(schema_rows):
+    """The column mappings the server really holds, added under the agent's answer, so
+    the user never sees a different picture than what will be saved."""
+    rows = [
+        r
+        for r in schema_rows or []
+        if isinstance(r, dict) and not _missing(r.get("target_attribute"))
+    ]
+    if not rows:
+        return ""
+    items = []
+    for r in rows:
+        sim = _f(r.get("similarity"))
+        weak = f" ({sim:.2f}, weak)" if sim < VERY_LOW_SCHEMA else ""
+        items.append(f"{r.get('source_attribute')} -> {r.get('target_attribute')}{weak}")
+    return (
+        "\n\n**Saved column mappings right now (checked by agent.py):** "
+        + "; ".join(items)
+        + "."
+    )
+
+
+_NOTES_FOR_TRACE = []  # agent.py's notes to the model, picked up by the trace
 
 
 def add_text(content, text):
     if not text:
         return content
+    _NOTES_FOR_TRACE.append(text.strip())
     if isinstance(content, str):
         return [{"type": "text", "text": content}, {"type": "text", "text": text}]
     if isinstance(content, list):
@@ -851,6 +982,10 @@ def bulk_update_tool(single, server_state=None):
             if lock:
                 blocked.append(lock)
                 continue
+            bad = value_not_allowed(single.name, ch)
+            if bad:
+                lines.append(bad)
+                continue
             try:
                 content, _ = await original(runtime=runtime, **ch)
                 r = parse_tool_output(content)
@@ -923,8 +1058,10 @@ def agent_tool(
         # drop empty settings (e.g. method_args: null), so the server uses its defaults
         # instead of failing ("'NoneType' object has no attribute 'update'")
         arguments = {k: v for k, v in arguments.items() if v is not None}
-        problem = check_call(tool.name, arguments, file_tag) or llm_cost_check(
-            tool.name, arguments, current_pairs
+        problem = (
+            check_call(tool.name, arguments, file_tag)
+            or llm_cost_check(tool.name, arguments, current_pairs)
+            or value_not_allowed(tool.name, arguments)
         )
         if not problem and LOCKS.enabled and tool.name in UPDATE_TOOLS:
             lock = LOCKS.check_update(tool.name, arguments)
@@ -934,6 +1071,8 @@ def agent_tool(
             return [{"type": "text", "text": problem}], None
         if arguments.get("source_dataset_path"):
             _LAST_SOURCE["path"] = arguments["source_dataset_path"]
+        if arguments.get("target_dataset_path"):
+            _LAST_TARGET["path"] = arguments["target_dataset_path"]
         schema_now, values_now = server_state() if server_state else ([], [])
         source_cols = None
         if arguments.get("source_dataset_path"):
@@ -1065,6 +1204,27 @@ def agent_tool(
                     "re-run.\n"
                 )
         if tool.name == "match_schema" and isinstance(rows, list):
+            weak = [
+                r
+                for r in rows
+                if isinstance(r, dict)
+                and not _missing(r.get("target_attribute"))
+                and _f(r.get("similarity")) < VERY_LOW_SCHEMA
+            ]
+            if weak:
+                after += (
+                    f"CHECK THESE (checked by agent.py): {len(weak)} column match(es) "
+                    f"scored below {VERY_LOW_SCHEMA}, which usually means a wrong match: "
+                    + "; ".join(
+                        f"{r.get('source_attribute')} -> {r.get('target_attribute')} "
+                        f"({_f(r.get('similarity')):.2f})"
+                        for r in weak
+                    )
+                    + ". Before value matching, check each one (rank_schema_matches, "
+                    "or look at the column's values). If a better target exists, tell "
+                    "the user and suggest it; if none fits, suggest leaving the column "
+                    "unmapped. Do not keep a weak match silently.\n"
+                )
             dups = duplicate_targets(harmonize_pairs(rows, values_now), source_cols)
             if dups:
                 after += duplicate_warning(dups) + "\n"
@@ -1096,6 +1256,13 @@ def agent_tool(
                 os.path.expanduser(arguments.get("output_folder_path") or ""),
                 arguments.get("file_name") or "",
             )
+            if _LAST_SOURCE["path"] or arguments.get("source_dataset_path"):
+                after += fill_empty_with_unknown(
+                    path,
+                    arguments.get("source_dataset_path") or _LAST_SOURCE["path"],
+                    harmonize_pairs(schema_now, values_now),
+                    _LAST_TARGET["path"],
+                )
             cols = file_columns(path)
             if cols is not None:
                 expected = [t for _, t in harmonize_pairs(schema_now, values_now)]
@@ -1325,6 +1492,21 @@ def fmt_sim(x):
 
 
 LOW = 0.5  # same threshold the system prompt uses to flag matches
+VERY_LOW_SCHEMA = 0.3  # column matches this weak are usually wrong (e.g. 0.10 site -> size)
+# USD per 1M tokens: input, cached input, output (OpenAI standard prices)
+PRICES = {
+    "gpt-5": (1.25, 0.125, 10.0),  # shut down Dec 11, 2026
+    "gpt-6.2-sol": (2.0, 0.10, 10.0),
+}
+
+
+def cost_usd(model, t):
+    """Estimated cost of the agent model's tokens, or None if its price is unknown."""
+    p = PRICES.get(str(model).split("/")[-1].lower())
+    if not p:
+        return None
+    fresh = t["in"] - t.get("cached", 0)
+    return (fresh * p[0] + t.get("cached", 0) * p[1] + t["out"] * p[2]) / 1e6
 
 TOOL_DEFAULT_METHOD = {
     "match_schema": "magneto_ft_llm",
@@ -1460,6 +1642,8 @@ class NarrativeTracer(BaseCallbackHandler):
         self.target_path = "gdc"  # last target schema
         self.value_method = None  # last value-matching method used
         self.totals = self._new_totals()
+        self.session = self._new_totals()  # whole run, never reset
+        self._step_lock = threading.Lock()
         os.makedirs(os.path.dirname(md_path), exist_ok=True)
 
     @staticmethod
@@ -1534,6 +1718,11 @@ class NarrativeTracer(BaseCallbackHandler):
         elif name in ("update_value_matching", "update_value_matchings"):
             self.mirror_values = rows
 
+    def _next_step(self):
+        with self._step_lock:
+            self.step += 1
+            return self.step
+
     def snapshot(self):
         return {
             "schema_matches": self.mirror_schema,
@@ -1570,6 +1759,10 @@ class NarrativeTracer(BaseCallbackHandler):
 
     def end_turn(self, final_text):
         t = self.totals
+        s = self.session
+        for k in ("llm_calls", "in", "out", "reasoning", "cached"):
+            s[k] += t.get(k, 0)
+        cost = cost_usd(self.agent_model, s)
         tools = ", ".join(f"{k} x{v}" for k, v in t["tools"].items()) or "none"
         methods = ", ".join(f"{k} x{v}" for k, v in t["methods"].items()) or "none"
         self._w(
@@ -1582,6 +1775,13 @@ class NarrativeTracer(BaseCallbackHandler):
             f"- LLM calls: {t['llm_calls']} ({t['llm_s']:.1f}s)",
             f"- Agent tokens: {t['in']} in (of which {t.get('cached', 0)} cached) / "
             f"{t['out']} out (of which {t['reasoning']} reasoning)",
+            f"- Whole session so far: {s['llm_calls']} LLM calls, {s['in']} in "
+            f"({s['cached']} cached) / {s['out']} out"
+            + (
+                f", about ${cost:.2f} (agent model only)"
+                if cost is not None
+                else ", cost unknown for this model"
+            ),
             f"- Tool calls: {tools} ({t['tool_s']:.1f}s), failed: {t.get('tool_errors', 0)}",
             f"- Matching methods used: {methods}",
             "- Note: methods with 'llm' in the name call an LLM inside the MCP server; "
@@ -1619,9 +1819,9 @@ class NarrativeTracer(BaseCallbackHandler):
         t["cached"] = t.get("cached", 0) + cached
         t["llm_s"] += dt
 
-        self.step += 1
+        step = self._next_step()  # one number per step, even when tools run at once
         lines = [
-            f"### Step {self.step}: LLM thinks ({self.agent_model}, {dt:.1f}s, {inp} in"
+            f"### Step {step}: LLM thinks ({self.agent_model}, {dt:.1f}s, {inp} in"
             + (f" ({cached} cached)" if cached else "")
             + f" / {out} out tokens"
             + (f", {rsn} reasoning" if rsn else "")
@@ -1664,7 +1864,7 @@ class NarrativeTracer(BaseCallbackHandler):
         self._w(*lines)
         self.turn_log.append(
             {
-                "step": self.step,
+                "step": step,
                 "kind": "agent thinking",
                 "agent_why": stated,
                 "model_reasoning": reasoning[:2000],
@@ -1697,10 +1897,14 @@ class NarrativeTracer(BaseCallbackHandler):
         self.totals["tool_s"] += dt
         self.totals["tools"][name] = self.totals["tools"].get(name, 0) + 1
 
-        self.step += 1
-        lines = [f"### Step {self.step}: Tool `{name}` ({dt:.1f}s)", ""]
+        step = self._next_step()  # one number per step, even when tools run at once
+        lines = [f"### Step {step}: Tool `{name}` ({dt:.1f}s)", ""]
         if name in TOOL_PURPOSE:
             lines.append(f"- Purpose: {TOOL_PURPOSE[name]}")
+        while _NOTES_FOR_TRACE:  # what agent.py added for the model after this result
+            for note_line in _NOTES_FOR_TRACE.pop(0).splitlines():
+                if note_line.strip():
+                    lines.append(f"- agent.py told the model: {note_line.strip()}")
         if name == "update_schema_matching":
             lines.append(
                 f"- Set: **{args.get('source_attribute')}** -> {args.get('new_target_attribute')}"
@@ -1792,7 +1996,7 @@ class NarrativeTracer(BaseCallbackHandler):
         if is_error:
             # MCP adapter returns tool failures as a normal message with status="error"
             self.totals["tool_errors"] = self.totals.get("tool_errors", 0) + 1
-            lines[0] = f"### Step {self.step}: Tool `{name}` FAILED ({dt:.1f}s)"
+            lines[0] = f"### Step {step}: Tool `{name}` FAILED ({dt:.1f}s)"
             lines += ["", f"**Error:** {short(result, 500)}", ""]
         else:
             self.turn_tools.append((name, args))
@@ -1815,7 +2019,7 @@ class NarrativeTracer(BaseCallbackHandler):
         self._w(*lines)
         self.turn_log.append(
             {
-                "step": self.step,
+                "step": step,
                 "kind": "tool call",
                 "tool": name,
                 "tool_purpose": TOOL_PURPOSE.get(name, ""),
@@ -1854,10 +2058,10 @@ class NarrativeTracer(BaseCallbackHandler):
     def on_tool_error(self, error, *, run_id, **kwargs):
         name, args, _ = self.tool_start.pop(run_id, ("tool", {}, time.time()))
         self.totals["tool_errors"] = self.totals.get("tool_errors", 0) + 1
-        self.step += 1
+        step = self._next_step()  # one number per step, even when tools run at once
         self.turn_log.append(
             {
-                "step": self.step,
+                "step": step,
                 "kind": "tool call",
                 "tool": name,
                 "inputs": _short_args(args),
@@ -1866,7 +2070,7 @@ class NarrativeTracer(BaseCallbackHandler):
             }
         )
         self._w(
-            f"### Step {self.step}: Tool `{name}` FAILED",
+            f"### Step {step}: Tool `{name}` FAILED",
             "",
             f"- Args: {short(args, 300)}",
             f"- Error: {short(str(error), 500)}",
@@ -2652,6 +2856,7 @@ async def run(args):
                     final = f"(run failed: {e})"
                     print(f"[agent] error: {e}")
                 s_ch, v_ch = await record_changes(text, "agent")
+                final += saved_mappings_footer(narrator.mirror_schema)
                 name_files_after_dataset()
                 narrator.end_turn(final)
                 log_turn(text, "agent", final)
