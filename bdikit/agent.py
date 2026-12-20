@@ -707,7 +707,8 @@ def fill_empty_with_unknown(out_path, source_path, pairs, target):
         note += (
             "agent.py left these empty cells blank, because the source column is mostly "
             "empty (an optional column, where empty means 'nothing to add'): "
-            + ", ".join(skipped) + ".\n"
+            + ", ".join(skipped)
+            + ".\n"
         )
     return note
 
@@ -726,7 +727,9 @@ def saved_mappings_footer(schema_rows):
     for r in rows:
         sim = _f(r.get("similarity"))
         weak = f" ({sim:.2f}, weak)" if sim < VERY_LOW_SCHEMA else ""
-        items.append(f"{r.get('source_attribute')} -> {r.get('target_attribute')}{weak}")
+        items.append(
+            f"{r.get('source_attribute')} -> {r.get('target_attribute')}{weak}"
+        )
     return (
         "\n\n**Saved column mappings right now (checked by agent.py):** "
         + "; ".join(items)
@@ -1492,7 +1495,8 @@ def fmt_sim(x):
 
 
 LOW = 0.5  # same threshold the system prompt uses to flag matches
-VERY_LOW_SCHEMA = 0.3  # column matches this weak are usually wrong (e.g. 0.10 site -> size)
+# column matches this weak are usually wrong (e.g. 0.10 site -> size)
+VERY_LOW_SCHEMA = 0.3
 # USD per 1M tokens: input, cached input, output (OpenAI standard prices)
 PRICES = {
     "gpt-5": (1.25, 0.125, 10.0),  # shut down Dec 11, 2026
@@ -1507,6 +1511,7 @@ def cost_usd(model, t):
         return None
     fresh = t["in"] - t.get("cached", 0)
     return (fresh * p[0] + t.get("cached", 0) * p[1] + t["out"] * p[2]) / 1e6
+
 
 TOOL_DEFAULT_METHOD = {
     "match_schema": "magneto_ft_llm",
