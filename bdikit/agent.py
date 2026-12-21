@@ -596,19 +596,29 @@ def _is_missing(x):
     return x is None or (isinstance(x, float) and x != x) or str(x).strip() == ""
 
 
+NO_TARGET_NAMES = {"", "none", "null", "nan"}
+
+
+def _no_target(name):
+    """True when a TARGET COLUMN name means "not mapped". Models un-map a column with
+    "" or with the word "None"; both must stay out of the file. (Only for column
+    names: a cell value such as "None" can be a real GDC value.)"""
+    return _is_missing(name) or str(name).strip().lower() in NO_TARGET_NAMES
+
+
 def harmonize_pairs(schema_rows, value_rows):
     """Column pairs that end up in the harmonized file: the value-matched pairs, plus
     the schema pairs of columns that had no value matching (same rule as the server)."""
     pairs, seen = [], set()
     for r in value_rows or []:
         key = (r.get("source_attribute"), r.get("target_attribute"))
-        if key not in seen and not _is_missing(key[1]):
+        if key not in seen and not _no_target(key[1]):
             seen.add(key)
             pairs.append(key)
     done = {p[0] for p in pairs}
     for r in schema_rows or []:
         src, tgt = r.get("source_attribute"), r.get("target_attribute")
-        if src not in done and not _is_missing(tgt):
+        if src not in done and not _no_target(tgt):
             done.add(src)
             pairs.append((src, tgt))
     return pairs
@@ -664,18 +674,81 @@ def duplicate_warning(dups):
         "rank_schema_matches for it and suggest the best 2-3 candidates).\n"
         "  2. Keep it as it is (only the last column is saved, the others are lost).\n"
         "  3. Something else they prefer.\n"
-        "Do not harmonize until the user has answered. Once the user has answered "
-        "(or has already said to keep the mappings as they are), call "
-        "materialize_mapping again: agent.py lets the second call through and the "
-        "file is saved."
+        "Fix it before saving: map the extra column(s) to another target, or un-map "
+        "the ones that should not be in the file (target left empty). If "
+        "materialize_mapping is called again without a fix, agent.py fixes it itself: "
+        "for each target it keeps the column with the strongest match and un-maps the "
+        "others, then saves and reports which columns were left out."
     )
     return "\n".join(lines)
 
 
+_DUP_TRIES = set()  # duplicate sets already blocked once at a save attempt
+_UNMAP = {"tool": None, "mirror": None}  # set in run(): the server's update tool
+
+
+async def auto_fix_duplicates(dups, schema_rows, value_rows, runtime=None):
+    """Second save attempt with the same duplicates: for each target keep the column
+    with the strongest match (then: the most filled) and un-map the others, so the
+    right column wins instead of whichever comes last. A column that has value
+    matching cannot be un-mapped with the server's tools; it is reported instead.
+    Returns a note for the model."""
+    tool = _UNMAP["tool"]
+    sim = {
+        r.get("source_attribute"): _f(r.get("similarity"))
+        for r in schema_rows or []
+        if isinstance(r, dict)
+    }
+    filled = fill_counts(_LAST_SOURCE["path"]) if _LAST_SOURCE["path"] else {}
+    value_matched = {
+        r.get("source_attribute") for r in value_rows or [] if isinstance(r, dict)
+    }
+    done, left = [], []
+    for tgt, srcs in dups.items():
+        keep = max(srcs, key=lambda c: (sim.get(c, 0.0), filled.get(c, 0)))
+        for src in srcs:
+            if src == keep:
+                continue
+            if tool is None or src in value_matched:
+                left.append(f"{src} -> {tgt}")
+                continue
+            try:
+                content, _ = await tool.coroutine(
+                    runtime=runtime,
+                    source_attribute=src,
+                    new_target_attribute="",
+                    new_similarity=0.0,
+                )
+                rows = parse_tool_output(content)
+                if isinstance(rows, list) and _UNMAP["mirror"]:
+                    _UNMAP["mirror"](rows)
+                done.append(
+                    f"- {tgt}: kept {keep} ({sim.get(keep, 0.0):.2f}), un-mapped "
+                    f"{src} ({sim.get(src, 0.0):.2f}); {src} is left out of the file"
+                )
+            except Exception as e:
+                left.append(f"{src} -> {tgt} ({short(e, 80)})")
+    note = ""
+    if done:
+        note += (
+            "agent.py fixed the duplicate target(s) itself, because the model tried "
+            "to save again without fixing them:\n" + "\n".join(done) + "\n"
+            "Tell the user which columns were left out and why.\n"
+        )
+    if left:
+        note += (
+            "agent.py could NOT un-map: " + ", ".join(left) + ". These columns have "
+            "value matching, which the server's tools cannot remove, so the file was "
+            "saved anyway and for these targets only one column's data is in it. "
+            "Tell the user.\n"
+        )
+    return note
+
+
 def drop_unnamed_columns(out_path):
-    """Un-mapped columns (target set to "") are still exported by the server, all into
-    one column with an empty header, and the last one wins. Remove such columns so an
-    un-mapped column's data never ends up in the file. Returns a note, or ""."""
+    """Un-mapped columns (target set to "" or "None") are still exported by the server,
+    all into one column with that header, and the last one wins. Remove such columns
+    so an un-mapped column's data never ends up in the file. Returns a note, or ""."""
     import csv
 
     try:
@@ -685,15 +758,15 @@ def drop_unnamed_columns(out_path):
         return ""
     if not rows:
         return ""
-    keep = [i for i, name in enumerate(rows[0]) if name.strip() != ""]
+    keep = [i for i, name in enumerate(rows[0]) if not _no_target(name)]
     dropped = len(rows[0]) - len(keep)
     if not dropped:
         return ""
     with open(out_path, "w", newline="") as f:
         csv.writer(f).writerows([[r[i] for i in keep if i < len(r)] for r in rows])
     return (
-        f"agent.py removed {dropped} column(s) with no name from the saved file: "
-        "they came from columns that were un-mapped (target left empty), so their "
+        f"agent.py removed {dropped} column(s) with no real name (empty or None) from "
+        "the saved file: they came from columns that were un-mapped, so their "
         "data must not be in the harmonized file.\n"
     )
 
@@ -799,7 +872,6 @@ def file_columns(path):
         return None
 
 
-_DUPLICATES_ASKED = set()  # duplicate-target warnings already shown before harmonizing
 _LLM_CONFIRMED = set()  # tools where the agent already confirmed a big "llm" call
 BIG_TARGET = 300  # more options than this makes the llm methods slow / too big
 
@@ -1120,14 +1192,16 @@ def agent_tool(
         source_cols = None
         if arguments.get("source_dataset_path"):
             source_cols = file_columns(arguments["source_dataset_path"])
+        auto_note = ""  # set when agent.py fixes duplicate targets itself
         if tool.name == "materialize_mapping":
             dups = duplicate_targets(
                 harmonize_pairs(schema_now, values_now), source_cols
             )
             key = json.dumps(dups, sort_keys=True)
-            if dups and key not in _DUPLICATES_ASKED:
-                # ask once; if the agent calls again after the user answered, go ahead
-                _DUPLICATES_ASKED.add(key)
+            if dups and key not in _DUP_TRIES:
+                # first try: do not save (the last column would silently overwrite
+                # the others); ask the model to fix it
+                _DUP_TRIES.add(key)
                 return [
                     {
                         "type": "text",
@@ -1135,9 +1209,17 @@ def agent_tool(
                         + duplicate_warning(dups),
                     }
                 ], None
+            if dups:
+                # tried again without a fix: keep the strongest match, un-map the rest
+                auto_note = await auto_fix_duplicates(
+                    dups, schema_now, values_now, runtime
+                )
+                schema_now, values_now = server_state() if server_state else ([], [])
         extra = {}
         note = ""
         after = ""  # extra notes for the model, added after the tool result
+        if tool.name == "materialize_mapping":
+            after += auto_note
         if tool.name == "match_values":
             # corrections that were never saved: the pairs used here differ from the
             # schema the server holds
@@ -1542,6 +1624,15 @@ VERY_LOW_SCHEMA = 0.3
 PRICES = {
     "gpt-5": (1.25, 0.125, 10.0),  # shut down Dec 11, 2026
     "gpt-6.2-sol": (2.0, 0.10, 10.0),
+    # OpenRouter list price; the provider it picks can charge a little more or less
+    "deepseek-r1-0528": (0.50, 0.35, 2.15),
+    # cheapest listed OpenRouter provider; others charge up to a few times more
+    "gpt-oss-120b": (0.03, 0.015, 0.15),
+    # list prices; cached-input price not known, so the full input price is used
+    # (the estimate may be a bit high)
+    "claude-sonnet-5.5": (2.0, 2.0, 10.0),
+    "kimi-k3.1-pro": (2.0, 2.0, 10.0),
+    "deepseek-v4.1-flash-1214": (0.15, 0.15, 0.60),
 }
 
 
@@ -2716,6 +2807,14 @@ async def run(args):
                     if not _missing(r.get("target_attribute"))
                 ]
 
+            _UNMAP["tool"] = next(
+                (t for t in tools if t.name == "update_schema_matching"), None
+            )
+            _UNMAP["mirror"] = lambda rows: setattr(
+                narrator,
+                "mirror_schema",
+                [r for r in rows if isinstance(r, dict)],
+            )
             agent_tools = [
                 agent_tool(
                     t,
