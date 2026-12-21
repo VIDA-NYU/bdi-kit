@@ -31,6 +31,18 @@ except ImportError:
     from bdikit.chatbot_tracing import JSONLTraceLogger, TRACES_DIR
 
 
+class SlimJSONLTraceLogger(JSONLTraceLogger):
+    """Raw log with only the events the provenance importer reads: tool calls, tool
+    results, model outputs and errors. The chain and llm_start events repeat the whole
+    conversation at every step (over 99% of the full log's size) and are skipped."""
+
+    KEEP = {"tool_start", "tool_end", "tool_error", "llm_end", "llm_error"}
+
+    def _write(self, event, run_id, parent_run_id, **fields):
+        if event in self.KEEP:
+            super()._write(event, run_id, parent_run_id, **fields)
+
+
 # ---------------------------------------------------------------------------
 # System prompt: read it from chatbot.py so both stay in sync.
 # (chatbot.py relaunches Streamlit on import, so we parse it instead.)
@@ -660,6 +672,32 @@ def duplicate_warning(dups):
     return "\n".join(lines)
 
 
+def drop_unnamed_columns(out_path):
+    """Un-mapped columns (target set to "") are still exported by the server, all into
+    one column with an empty header, and the last one wins. Remove such columns so an
+    un-mapped column's data never ends up in the file. Returns a note, or ""."""
+    import csv
+
+    try:
+        with open(out_path, newline="") as f:
+            rows = list(csv.reader(f))
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    keep = [i for i, name in enumerate(rows[0]) if name.strip() != ""]
+    dropped = len(rows[0]) - len(keep)
+    if not dropped:
+        return ""
+    with open(out_path, "w", newline="") as f:
+        csv.writer(f).writerows([[r[i] for i in keep if i < len(r)] for r in rows])
+    return (
+        f"agent.py removed {dropped} column(s) with no name from the saved file: "
+        "they came from columns that were un-mapped (target left empty), so their "
+        "data must not be in the harmonized file.\n"
+    )
+
+
 EMPTY_MEANS_NOTHING = 0.5  # source column more than half empty: do not fill "Unknown"
 
 
@@ -716,12 +754,14 @@ def fill_empty_with_unknown(out_path, source_path, pairs, target):
 def saved_mappings_footer(schema_rows):
     """The column mappings the server really holds, added under the agent's answer, so
     the user never sees a different picture than what will be saved."""
-    rows = [
-        r
-        for r in schema_rows or []
-        if isinstance(r, dict) and not _missing(r.get("target_attribute"))
+    all_rows = [r for r in schema_rows or [] if isinstance(r, dict)]
+    rows = [r for r in all_rows if not _missing(r.get("target_attribute"))]
+    unmapped = [
+        str(r.get("source_attribute"))
+        for r in all_rows
+        if _missing(r.get("target_attribute"))
     ]
-    if not rows:
+    if not rows and not unmapped:
         return ""
     items = []
     for r in rows:
@@ -730,11 +770,11 @@ def saved_mappings_footer(schema_rows):
         items.append(
             f"{r.get('source_attribute')} -> {r.get('target_attribute')}{weak}"
         )
-    return (
-        "\n\n**Saved column mappings right now (checked by agent.py):** "
-        + "; ".join(items)
-        + "."
-    )
+    text = "\n\n**Saved column mappings right now (checked by agent.py):** "
+    text += "; ".join(items) + "." if items else "none."
+    if unmapped:
+        text += " Not mapped (left out of the file): " + ", ".join(unmapped) + "."
+    return text
 
 
 _NOTES_FOR_TRACE = []  # agent.py's notes to the model, picked up by the trace
@@ -1259,6 +1299,7 @@ def agent_tool(
                 os.path.expanduser(arguments.get("output_folder_path") or ""),
                 arguments.get("file_name") or "",
             )
+            after += drop_unnamed_columns(path)
             if _LAST_SOURCE["path"] or arguments.get("source_dataset_path"):
                 after += fill_empty_with_unknown(
                     path,
@@ -2597,9 +2638,12 @@ async def run(args):
 
     mcp_model = args.mcp_llm or args.llm
     # full raw event log (.jsonl, same format as chatbot_tracing.py; large: it repeats
-    # the conversation at every step). On by default, --no-raw-log turns it off
+    # the conversation at every step). On by default but slim (SlimJSONLTraceLogger);
+    # --full-raw-log keeps everything, --no-raw-log turns it off
     raw_logger = (
-        JSONLTraceLogger(os.path.join(trace_dir, f"{base}.jsonl"), thread_id=thread_id)
+        (JSONLTraceLogger if args.full_raw_log else SlimJSONLTraceLogger)(
+            os.path.join(trace_dir, f"{base}.jsonl"), thread_id=thread_id
+        )
         if args.raw_log
         else None
     )
@@ -2942,13 +2986,21 @@ def parse_args(argv=None):
     p.add_argument(
         "--no-trace-print",
         action="store_true",
-        help="Only print the answer (trace is still saved to the .md/.jsonl files)",
+        help="Only print the answer (trace is still saved to the .md/.json files)",
     )
     p.add_argument(
         "--no-raw-log",
         dest="raw_log",
         action="store_false",
-        help="Don't save the full raw event log (.jsonl; it can be hundreds of MB per run)",
+        help="Don't save the raw event log (.jsonl) at all",
+    )
+    p.add_argument(
+        "--full-raw-log",
+        action="store_true",
+        help="Save every raw event (the old .jsonl: hundreds of MB per run, because "
+        "the conversation is repeated at every step). By default only tool calls, "
+        "tool results, model outputs and errors are kept (a few MB), which is all "
+        "the provenance importer reads",
     )
     return p.parse_args(argv)
 
